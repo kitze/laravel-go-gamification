@@ -652,3 +652,133 @@ func TestLaravelPackageIntegration(t *testing.T) {
 		t.Fatalf("got %v, want GiftLimits validation error", err)
 	}
 }
+
+func TestSecurityAuditRegressions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// 1. Ledger overflow rejected rather than wrapping balance/earned negative.
+	eng := gamification.New(func(cfg *gamification.Config) {
+		cfg.Now = func() time.Time { return now }
+		cfg.GiftLimits = gamification.GiftLimits{DailyLimit: math.MaxInt}
+	})
+	if _, _, err := eng.Award(ctx, gamification.AwardRequest{
+		UserID: "rich", Type: gamification.PointArticle, Points: math.MaxInt, IdempotencyKey: "k-max",
+	}); err != nil {
+		t.Fatalf("Award MaxInt: %v", err)
+	}
+	if _, _, err := eng.Award(ctx, gamification.AwardRequest{
+		UserID: "rich", Type: gamification.PointArticle, Points: 1, IdempotencyKey: "k-overflow",
+	}); !errors.Is(err, gamification.ErrInvalidAmount) {
+		t.Fatalf("overflow Award err = %v, want ErrInvalidAmount", err)
+	}
+
+	// 2. Daily gift limit overflow check: send MaxInt-1, top-up 10 (wait: spendable balance=1, earned=MaxInt -> use TransferReceived!),
+	// then sending 2 exceeds DailyLimit=MaxInt without wrapping negative.
+	if _, err := eng.Gift(ctx, gamification.GiftRequest{
+		SenderID: "rich", RecipientID: "peer", Amount: math.MaxInt - 1, RequestID: "huge-1",
+	}); err != nil {
+		t.Fatalf("huge gift 1: %v", err)
+	}
+	// Transfer 5 back from peer to rich so rich has balance=6 without changing earnedTotal.
+	if _, err := eng.Gift(ctx, gamification.GiftRequest{
+		SenderID: "peer", RecipientID: "rich", Amount: 5, RequestID: "back-1",
+	}); err != nil {
+		t.Fatalf("transfer back: %v", err)
+	}
+	if _, err := eng.Gift(ctx, gamification.GiftRequest{
+		SenderID: "rich", RecipientID: "peer", Amount: 2, RequestID: "huge-2",
+	}); !errors.Is(err, gamification.ErrGiftLimitExceeded) {
+		t.Fatalf("overflowing daily limit err = %v, want ErrGiftLimitExceeded", err)
+	}
+
+	// 3. Cross-sender delimiter collision prevented ("a:b"+"c" vs "a"+"b:c").
+	eng2 := gamification.New(func(cfg *gamification.Config) {
+		cfg.Now = func() time.Time { return now }
+		cfg.GiftLimits = gamification.GiftLimits{DailyCountLimit: 1}
+	})
+	_, _, _ = eng2.Award(ctx, gamification.AwardRequest{UserID: "a:b", Type: gamification.PointArticle, Points: 50, RefID: "r1", IdempotencyKey: "seed-ab"})
+	gAB, err := eng2.Gift(ctx, gamification.GiftRequest{
+		SenderID: "a:b", RecipientID: "dest", Amount: 10, RequestID: "c",
+		Meta: map[string]any{"nested": map[string]any{"v": "orig"}},
+	})
+	if err != nil || gAB.Replayed {
+		t.Fatalf("gift from a:b failed: (%+v, %v)", gAB, err)
+	}
+	// User "a" has 0 balance; must NOT replay "a:b"'s gift!
+	if _, err := eng2.Gift(ctx, gamification.GiftRequest{
+		SenderID: "a", RecipientID: "dest", Amount: 10, RequestID: "b:c",
+	}); !errors.Is(err, gamification.ErrInsufficientBalance) {
+		t.Fatalf("cross-sender collision err = %v, want ErrInsufficientBalance", err)
+	}
+
+	// 4. Deep-cloned Meta prevents mutation aliasing across GiftResult replays.
+	gAB.SenderEntry.Meta["nested"].(map[string]any)["v"] = "hacked"
+	gABReplay, err := eng2.Gift(ctx, gamification.GiftRequest{
+		SenderID: "a:b", RecipientID: "dest", Amount: 10, RequestID: "c",
+	})
+	if err != nil || !gABReplay.Replayed {
+		t.Fatalf("replay failed: (%+v, %v)", gABReplay, err)
+	}
+	if got := gABReplay.SenderEntry.Meta["nested"].(map[string]any)["v"]; got != "orig" {
+		t.Fatalf("GiftResult replay leaked mutated Meta: got %v", got)
+	}
+
+	// 5. RemoveByRef on transfer clears gift idempotency cache and daily gift count limit.
+	if removed, err := eng2.RemoveByRef(ctx, gAB.TransferID); err != nil || removed != 2 {
+		t.Fatalf("RemoveByRef(transfer) = (%d, %v), want (2, nil)", removed, err)
+	}
+	// DailyCountLimit is 1; after reversing the gift, a:b can send a new gift today (and reusing req "c" creates fresh, not stale replay).
+	gFresh, err := eng2.Gift(ctx, gamification.GiftRequest{
+		SenderID: "a:b", RecipientID: "dest", Amount: 10, RequestID: "c",
+	})
+	if err != nil || gFresh.Replayed {
+		t.Fatalf("gift after RemoveByRef = (%+v, %v), want fresh non-replayed transfer", gFresh, err)
+	}
+
+	// 6. Award idempotency replay rejects changed RefID.
+	if _, _, err := eng2.Award(ctx, gamification.AwardRequest{
+		UserID: "a:b", Type: gamification.PointArticle, Points: 50, RefID: "different-ref", IdempotencyKey: "seed-ab",
+	}); !errors.Is(err, gamification.ErrIdempotencyConflict) {
+		t.Fatalf("Award replay with changed RefID err = %v, want ErrIdempotencyConflict", err)
+	}
+
+	// 7. Engine.Leaderboard(PeriodRolling30d) honors custom Config.WindowDays.
+	eng7 := gamification.New(func(cfg *gamification.Config) {
+		cfg.WindowDays = 7
+		cfg.Now = func() time.Time { return now }
+	})
+	_, _, _ = eng7.Award(ctx, gamification.AwardRequest{
+		UserID: "old_user", Type: gamification.PointArticle, Points: 100, CreatedAt: now.AddDate(0, 0, -10),
+	})
+	_, _, _ = eng7.Award(ctx, gamification.AwardRequest{
+		UserID: "recent_user", Type: gamification.PointArticle, Points: 50, CreatedAt: now.AddDate(0, 0, -3),
+	})
+	lb, _, err := eng7.Leaderboard(ctx, gamification.PeriodRolling30d, 0, 10)
+	if err != nil || len(lb) != 1 || lb[0].UserID != "recent_user" {
+		t.Fatalf("Leaderboard(30d) ignored WindowDays=7: got %+v, err=%v", lb, err)
+	}
+
+	// 8. Large RollingWindow / negative LeaderboardWindow offset do not overflow duration.
+	bigWin := gamification.RollingWindow(106752, now)
+	if bigWin.Start == nil || bigWin.End == nil || !bigWin.Start.Before(*bigWin.End) {
+		t.Fatalf("RollingWindow(106752) overflowed: %+v", bigWin)
+	}
+	farPast := gamification.LeaderboardWindow(gamification.PeriodRolling30d, -4000, now)
+	if farPast.Start == nil || farPast.End == nil || !farPast.Start.Before(*farPast.End) || !farPast.End.Before(now) {
+		t.Fatalf("LeaderboardWindow(-4000) overflowed: %+v", farPast)
+	}
+
+	// 9. BadgeProgress returns 100 for MaxInt instead of float-to-int overflow to 0.
+	b := gamification.BadgeDefinition{Key: "first-post", Metric: gamification.MetricPosts, Threshold: 1}
+	if pct := gamification.BadgeProgress(b, gamification.BadgeStats{gamification.MetricPosts: math.MaxInt}); pct != 100 {
+		t.Fatalf("BadgeProgress(MaxInt) = %d, want 100", pct)
+	}
+
+	// 10. ProgressForXP(MinInt) saturates Remaining instead of wrapping negative -> 0.
+	progMin := gamification.ProgressForXP(math.MinInt)
+	if progMin.Remaining <= 0 {
+		t.Fatalf("ProgressForXP(MinInt).Remaining = %d, want > 0", progMin.Remaining)
+	}
+}

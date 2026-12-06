@@ -2,6 +2,7 @@ package gamification
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"sort"
 	"time"
@@ -62,19 +63,47 @@ func (w PeriodWindow) Contains(t time.Time) bool {
 }
 
 // RollingWindow returns a rolling N*24h window ending at at: (at - N*24h, at],
-// matching rollingWindowStart in Tinkerer Club (pure instant arithmetic, no DST).
+// matching rollingWindowStart in Tinkerer Club (pure UTC calendar/instant arithmetic, no DST).
 func RollingWindow(days int, at time.Time) PeriodWindow {
 	if days <= 0 {
 		return PeriodWindow{}
 	}
 	end := at.UTC()
-	start := end.Add(-time.Duration(days) * 24 * time.Hour)
+	start := shiftUTCDays(end, -days)
 	return PeriodWindow{
 		Start:          &start,
 		End:            &end,
 		StartExclusive: true,
 		EndInclusive:   true,
 	}
+}
+
+func rollingWindowWithOffset(windowDays, offset int, at time.Time) PeriodWindow {
+	if windowDays <= 0 {
+		windowDays = DefaultWindowDays
+	}
+	now := at.UTC()
+	if offset < 0 {
+		var shiftDays int
+		if offset < math.MinInt/windowDays {
+			shiftDays = math.MinInt
+		} else {
+			shiftDays = offset * windowDays
+		}
+		now = shiftUTCDays(now, shiftDays)
+	}
+	return RollingWindow(windowDays, now)
+}
+
+func shiftUTCDays(t time.Time, days int) time.Time {
+	// Use UTC AddDate (exact 24h steps in UTC) while clamping extreme year shifts safely.
+	const maxSafeDays = 100_000 * 365 // ~100,000 years
+	if days > maxSafeDays {
+		days = maxSafeDays
+	} else if days < -maxSafeDays {
+		days = -maxSafeDays
+	}
+	return t.UTC().AddDate(0, 0, days)
 }
 
 // LeaderboardWindow computes the UTC calendar boundary for period shifted by
@@ -87,10 +116,7 @@ func LeaderboardWindow(period Period, offset int, at time.Time) PeriodWindow {
 	case PeriodAll:
 		return PeriodWindow{}
 	case PeriodRolling30d:
-		if offset < 0 {
-			now = now.Add(time.Duration(offset*DefaultWindowDays) * 24 * time.Hour)
-		}
-		return RollingWindow(DefaultWindowDays, now)
+		return rollingWindowWithOffset(DefaultWindowDays, offset, now)
 	}
 
 	steps := min(0, offset)

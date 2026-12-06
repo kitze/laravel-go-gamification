@@ -1,6 +1,9 @@
 package gamification
 
-import "slices"
+import (
+	"math"
+	"slices"
+)
 
 // LevelInfo describes one rung on the Tinkerer Club XP/Sparks level ladder.
 type LevelInfo struct {
@@ -118,13 +121,13 @@ func ProgressForXPIn(table []LevelInfo, xp int) LevelProgress {
 		}
 	}
 
-	earnedInLevel := max(xp-lvl.MinPoints, 0)
+	earnedInLevel := max(subIntSat(xp, lvl.MinPoints), 0)
 	neededForNext := 0
 	remaining := 0
 	ratio := 1.0
 	if next != nil {
-		neededForNext = max(next.MinPoints-lvl.MinPoints, 1)
-		remaining = max(next.MinPoints-xp, 0)
+		neededForNext = max(subIntSat(next.MinPoints, lvl.MinPoints), 1)
+		remaining = max(subIntSat(next.MinPoints, xp), 0)
 		ratio = min(float64(earnedInLevel)/float64(neededForNext), 1.0)
 	}
 
@@ -137,6 +140,16 @@ func ProgressForXPIn(table []LevelInfo, xp int) LevelProgress {
 		Remaining:     remaining,
 		Ratio:         ratio,
 	}
+}
+
+func subIntSat(a, b int) int {
+	if b > 0 && a < math.MinInt+b {
+		return math.MinInt
+	}
+	if b < 0 && a > math.MaxInt+b {
+		return math.MaxInt
+	}
+	return a - b
 }
 
 // Privileges returns a copy of the Tinkerer Club level-gated privileges table.

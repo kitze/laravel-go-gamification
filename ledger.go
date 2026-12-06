@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
+	"math"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -137,13 +138,18 @@ type LedgerStore interface {
 // MemoryStore is a concurrency-safe in-memory [LedgerStore] implementation
 // suitable for single-node apps, prototypes, and tests.
 type MemoryStore struct {
-	mu          sync.RWMutex
-	now         func() time.Time
-	nextID      uint64
-	entries     []*LedgerEntry
-	byIdemKey   map[string]*LedgerEntry
-	giftsByKey  map[string]*giftRecord
-	giftHistory []giftHistoryItem
+	mu                sync.RWMutex
+	now               func() time.Time
+	nextID            uint64
+	entries           []*LedgerEntry
+	byIdemKey         map[string]*LedgerEntry
+	giftsByKey        map[giftIdemKey]*giftRecord
+	giftsByTransferID map[string]giftIdemKey
+}
+
+type giftIdemKey struct {
+	senderID  string
+	requestID string
 }
 
 type giftRecord struct {
@@ -151,19 +157,13 @@ type giftRecord struct {
 	result GiftResult
 }
 
-type giftHistoryItem struct {
-	senderID    string
-	recipientID string
-	amount      int
-	createdAt   time.Time
-}
-
 // NewMemoryStore creates an empty, thread-safe in-memory [LedgerStore].
 func NewMemoryStore(opts ...func(*MemoryStore)) *MemoryStore {
 	s := &MemoryStore{
-		now:        func() time.Time { return time.Now().UTC() },
-		byIdemKey:  make(map[string]*LedgerEntry),
-		giftsByKey: make(map[string]*giftRecord),
+		now:               func() time.Time { return time.Now().UTC() },
+		byIdemKey:         make(map[string]*LedgerEntry),
+		giftsByKey:        make(map[giftIdemKey]*giftRecord),
+		giftsByTransferID: make(map[string]giftIdemKey),
 	}
 	for _, fn := range opts {
 		if fn != nil {
@@ -213,12 +213,16 @@ func (s *MemoryStore) Award(ctx context.Context, req AwardRequest) (*LedgerEntry
 
 	if req.IdempotencyKey != "" {
 		if existing, ok := s.byIdemKey[req.IdempotencyKey]; ok {
-			if existing.UserID != req.UserID || existing.Type != req.Type || existing.Points != req.Points {
+			if existing.UserID != req.UserID || existing.Type != req.Type || existing.Points != req.Points || existing.RefID != req.RefID {
 				return nil, false, ErrIdempotencyConflict
 			}
 			cp := cloneLedgerEntry(existing)
 			return &cp, false, nil
 		}
+	}
+
+	if s.wouldOverflowUserTotalsLocked(req.UserID, req.Type, req.Points) {
+		return nil, false, fmt.Errorf("%w: ledger total overflow", ErrInvalidAmount)
 	}
 
 	entry := &LedgerEntry{
@@ -229,7 +233,7 @@ func (s *MemoryStore) Award(ctx context.Context, req AwardRequest) (*LedgerEntry
 		Points:         req.Points,
 		RefID:          req.RefID,
 		IdempotencyKey: req.IdempotencyKey,
-		Meta:           maps.Clone(req.Meta),
+		Meta:           cloneMeta(req.Meta),
 		CreatedAt:      s.resolveTimeLocked(req.CreatedAt),
 	}
 	s.entries = append(s.entries, entry)
@@ -272,6 +276,12 @@ func (s *MemoryStore) RemoveByRef(ctx context.Context, refID string, types []Poi
 			if entry.IdempotencyKey != "" {
 				delete(s.byIdemKey, entry.IdempotencyKey)
 			}
+			if entry.Type == PointTransferSent || entry.Type == PointTransferReceived {
+				if gk, ok := s.giftsByTransferID[entry.RefID]; ok {
+					delete(s.giftsByKey, gk)
+					delete(s.giftsByTransferID, entry.RefID)
+				}
+			}
 			removed++
 			continue
 		}
@@ -305,10 +315,13 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 	defer s.mu.Unlock()
 
 	transferID := ""
+	var gk giftIdemKey
 	if req.RequestID != "" {
-		transferID = fmt.Sprintf("gift:%s:%s", req.SenderID, req.RequestID)
-		if prev, ok := s.giftsByKey[transferID]; ok {
-			if prev.req.RecipientID != req.RecipientID ||
+		gk = giftIdemKey{senderID: req.SenderID, requestID: req.RequestID}
+		transferID = fmt.Sprintf("gift:%s:%s", escapeKeyPart(req.SenderID), escapeKeyPart(req.RequestID))
+		if prev, ok := s.giftsByKey[gk]; ok {
+			if prev.req.SenderID != req.SenderID ||
+				prev.req.RecipientID != req.RecipientID ||
 				prev.req.Amount != req.Amount ||
 				prev.req.PresetID != req.PresetID ||
 				prev.req.Message != req.Message ||
@@ -316,7 +329,7 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 				prev.req.TargetID != req.TargetID {
 				return nil, ErrIdempotencyConflict
 			}
-			res := prev.result
+			res := cloneGiftResult(prev.result)
 			res.Replayed = true
 			return &res, nil
 		}
@@ -334,26 +347,30 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 		sentToday := 0
 		sentTodayToTarget := 0
 		countToday := 0
-		for _, item := range s.giftHistory {
-			if item.senderID != req.SenderID {
+		for _, entry := range s.entries {
+			if entry.Type != PointTransferSent || entry.UserID != req.SenderID {
 				continue
 			}
-			if item.createdAt.Before(dayStart) || !item.createdAt.Before(dayEnd) {
+			if entry.CreatedAt.Before(dayStart) || !entry.CreatedAt.Before(dayEnd) {
 				continue
 			}
-			sentToday += item.amount
+			amt := -entry.Points
+			if amt <= 0 {
+				continue
+			}
+			sentToday = addIntSat(sentToday, amt)
 			countToday++
-			if item.recipientID == req.RecipientID {
-				sentTodayToTarget += item.amount
+			if entry.CounterpartyID == req.RecipientID {
+				sentTodayToTarget = addIntSat(sentTodayToTarget, amt)
 			}
 		}
 		if limits.DailyCountLimit > 0 && countToday >= limits.DailyCountLimit {
 			return nil, fmt.Errorf("%w: daily gift count limit (%d) reached", ErrGiftLimitExceeded, limits.DailyCountLimit)
 		}
-		if limits.DailyLimit > 0 && sentToday+req.Amount > limits.DailyLimit {
+		if limits.DailyLimit > 0 && (sentToday >= limits.DailyLimit || req.Amount > limits.DailyLimit-sentToday) {
 			return nil, fmt.Errorf("%w: daily gift limit (%d) exceeded", ErrGiftLimitExceeded, limits.DailyLimit)
 		}
-		if limits.DailyPerTargetLimit > 0 && sentTodayToTarget+req.Amount > limits.DailyPerTargetLimit {
+		if limits.DailyPerTargetLimit > 0 && (sentTodayToTarget >= limits.DailyPerTargetLimit || req.Amount > limits.DailyPerTargetLimit-sentTodayToTarget) {
 			return nil, fmt.Errorf("%w: daily per-recipient limit (%d) exceeded", ErrGiftLimitExceeded, limits.DailyPerTargetLimit)
 		}
 	}
@@ -362,6 +379,9 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 	if balance < req.Amount {
 		return nil, ErrInsufficientBalance
 	}
+	if s.wouldOverflowUserTotalsLocked(req.RecipientID, PointTransferReceived, req.Amount) {
+		return nil, fmt.Errorf("%w: recipient balance overflow", ErrInvalidAmount)
+	}
 
 	if transferID == "" {
 		transferID = s.nextEntryIDLocked("gift")
@@ -369,6 +389,12 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 
 	sentKey := transferID + ":sent"
 	recvKey := transferID + ":received"
+	if _, exists := s.byIdemKey[sentKey]; exists {
+		return nil, ErrIdempotencyConflict
+	}
+	if _, exists := s.byIdemKey[recvKey]; exists {
+		return nil, ErrIdempotencyConflict
+	}
 
 	sentEntry := &LedgerEntry{
 		ID:             s.nextEntryIDLocked("pt"),
@@ -381,7 +407,7 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 		CounterpartyID: req.RecipientID,
 		PresetID:       req.PresetID,
 		Message:        req.Message,
-		Meta:           maps.Clone(req.Meta),
+		Meta:           cloneMeta(req.Meta),
 		CreatedAt:      now,
 	}
 	recvEntry := &LedgerEntry{
@@ -395,19 +421,13 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 		CounterpartyID: req.SenderID,
 		PresetID:       req.PresetID,
 		Message:        req.Message,
-		Meta:           maps.Clone(req.Meta),
+		Meta:           cloneMeta(req.Meta),
 		CreatedAt:      now,
 	}
 
 	s.entries = append(s.entries, sentEntry, recvEntry)
 	s.byIdemKey[sentKey] = sentEntry
 	s.byIdemKey[recvKey] = recvEntry
-	s.giftHistory = append(s.giftHistory, giftHistoryItem{
-		senderID:    req.SenderID,
-		recipientID: req.RecipientID,
-		amount:      req.Amount,
-		createdAt:   now,
-	})
 
 	result := GiftResult{
 		TransferID:     transferID,
@@ -417,10 +437,11 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 		SenderBalance:  balance - req.Amount,
 	}
 	if req.RequestID != "" {
-		s.giftsByKey[transferID] = &giftRecord{
+		s.giftsByKey[gk] = &giftRecord{
 			req:    req,
-			result: result,
+			result: cloneGiftResult(result),
 		}
+		s.giftsByTransferID[transferID] = gk
 	}
 	return &result, nil
 }
@@ -488,7 +509,7 @@ func (s *MemoryStore) Spend(ctx context.Context, req SpendRequest) (*LedgerEntry
 		RefID:          req.RefID,
 		IdempotencyKey: req.IdempotencyKey,
 		Message:        req.Message,
-		Meta:           maps.Clone(req.Meta),
+		Meta:           cloneMeta(req.Meta),
 		CreatedAt:      now,
 	}
 	s.entries = append(s.entries, entry)
@@ -528,11 +549,11 @@ func (s *MemoryStore) Summary(ctx context.Context, userID string, at time.Time, 
 			continue
 		}
 		hasEvents = true
-		balance += entry.Points
+		balance = addIntSat(balance, entry.Points)
 		if IsEarningEntry(entry.Type, entry.Points) {
-			earnedTotal += entry.Points
+			earnedTotal = addIntSat(earnedTotal, entry.Points)
 			if rolling.Contains(entry.CreatedAt) {
-				earned30d += entry.Points
+				earned30d = addIntSat(earned30d, entry.Points)
 			}
 		}
 	}
@@ -610,7 +631,7 @@ func (s *MemoryStore) Standings(ctx context.Context, window PeriodWindow, limit 
 		if !window.Contains(entry.CreatedAt) {
 			continue
 		}
-		totals[entry.UserID] += entry.Points
+		totals[entry.UserID] = addIntSat(totals[entry.UserID], entry.Points)
 	}
 
 	rows := make([]Standing, 0, len(totals))
@@ -631,10 +652,34 @@ func (s *MemoryStore) balanceLocked(userID string) int {
 	total := 0
 	for _, entry := range s.entries {
 		if entry.UserID == userID {
-			total += entry.Points
+			total = addIntSat(total, entry.Points)
 		}
 	}
 	return total
+}
+
+func (s *MemoryStore) wouldOverflowUserTotalsLocked(userID string, ptType PointType, delta int) bool {
+	if delta <= 0 {
+		return false
+	}
+	var balance, earned int
+	isEarning := IsEarningEntry(ptType, delta)
+	for _, entry := range s.entries {
+		if entry.UserID != userID {
+			continue
+		}
+		balance = addIntSat(balance, entry.Points)
+		if IsEarningEntry(entry.Type, entry.Points) {
+			earned = addIntSat(earned, entry.Points)
+		}
+	}
+	if balance > math.MaxInt-delta {
+		return true
+	}
+	if isEarning && earned > math.MaxInt-delta {
+		return true
+	}
+	return false
 }
 
 func (s *MemoryStore) earnedInWindowLocked(userID string, window PeriodWindow) int {
@@ -644,10 +689,28 @@ func (s *MemoryStore) earnedInWindowLocked(userID string, window PeriodWindow) i
 			continue
 		}
 		if IsEarningEntry(entry.Type, entry.Points) && window.Contains(entry.CreatedAt) {
-			total += entry.Points
+			total = addIntSat(total, entry.Points)
 		}
 	}
 	return total
+}
+
+func addIntSat(a, b int) int {
+	if b > 0 && a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	if b < 0 && a < math.MinInt-b {
+		return math.MinInt
+	}
+	return a + b
+}
+
+func escapeKeyPart(s string) string {
+	if !strings.ContainsAny(s, "%:") {
+		return s
+	}
+	s = strings.ReplaceAll(s, "%", "%25")
+	return strings.ReplaceAll(s, ":", "%3A")
 }
 
 func matchesLedgerFilter(entry *LedgerEntry, filter LedgerFilter) bool {
@@ -665,10 +728,45 @@ func matchesLedgerFilter(entry *LedgerEntry, filter LedgerFilter) bool {
 	}
 }
 
+func cloneGiftResult(r GiftResult) GiftResult {
+	r.SenderEntry = cloneLedgerEntry(&r.SenderEntry)
+	r.RecipientEntry = cloneLedgerEntry(&r.RecipientEntry)
+	return r
+}
+
 func cloneLedgerEntry(e *LedgerEntry) LedgerEntry {
 	cp := *e
 	if e.Meta != nil {
-		cp.Meta = maps.Clone(e.Meta)
+		cp.Meta = cloneMeta(e.Meta)
 	}
 	return cp
+}
+
+func cloneMeta(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = cloneMetaValue(v)
+	}
+	return dst
+}
+
+func cloneMetaValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return cloneMeta(val)
+	case []any:
+		if val == nil {
+			return []any(nil)
+		}
+		cp := make([]any, len(val))
+		for i, elem := range val {
+			cp[i] = cloneMetaValue(elem)
+		}
+		return cp
+	default:
+		return v
+	}
 }

@@ -354,7 +354,7 @@ func (e *Engine) RedeemShopItem(ctx context.Context, userID, itemID, requestID s
 
 	idemKey := ""
 	if requestID != "" {
-		idemKey = fmt.Sprintf("shop:%s:%s", userID, requestID)
+		idemKey = fmt.Sprintf("shop:%s:%s", escapeKeyPart(userID), escapeKeyPart(requestID))
 	}
 	return e.Spend(ctx, SpendRequest{
 		UserID:         userID,
@@ -385,7 +385,16 @@ func (e *Engine) Ledger(ctx context.Context, userID string, filter LedgerFilter,
 // Leaderboard returns competition-ranked earned Sparks standings for period
 // shifted by offset (0 = current, -1 = previous).
 func (e *Engine) Leaderboard(ctx context.Context, period Period, offset, limit int) ([]RankedStanding, PeriodWindow, error) {
-	window := LeaderboardWindow(period, offset, e.now())
+	now := e.now()
+	var window PeriodWindow
+	if period == PeriodRolling30d {
+		e.mu.RLock()
+		windowDays := e.cfg.WindowDays
+		e.mu.RUnlock()
+		window = rollingWindowWithOffset(windowDays, offset, now)
+	} else {
+		window = LeaderboardWindow(period, offset, now)
+	}
 	rows, err := e.Store().Standings(ctx, window, limit)
 	if err != nil {
 		return nil, window, err

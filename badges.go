@@ -185,6 +185,9 @@ func BadgeProgress(badge BadgeDefinition, stats BadgeStats) int {
 	if val <= 0 {
 		return 0
 	}
+	if val >= badge.Threshold {
+		return 100
+	}
 	pct := int(math.Round((float64(val) / float64(badge.Threshold)) * 100))
 	return min(max(pct, 0), 100)
 }
