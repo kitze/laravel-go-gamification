@@ -63,6 +63,11 @@ func DefaultConfig() Config {
 	}
 }
 
+// Validate checks that the configuration is internally consistent.
+func (c Config) Validate() error {
+	return c.validate()
+}
+
 func (c Config) validate() error {
 	if c.WindowDays <= 0 {
 		return errors.New("gamification: WindowDays must be positive")
@@ -70,10 +75,15 @@ func (c Config) validate() error {
 	if len(c.Levels) == 0 {
 		return errors.New("gamification: Levels must contain at least one level")
 	}
-	for i := 1; i < len(c.Levels); i++ {
-		if c.Levels[i].MinPoints < c.Levels[i-1].MinPoints {
+	seenLevels := make(map[int]struct{}, len(c.Levels))
+	for i, lvl := range c.Levels {
+		if i > 0 && lvl.MinPoints < c.Levels[i-1].MinPoints {
 			return fmt.Errorf("gamification: Levels must be sorted by ascending MinPoints (index %d)", i)
 		}
+		if _, dup := seenLevels[lvl.Level]; dup {
+			return fmt.Errorf("gamification: duplicate Level %d (index %d)", lvl.Level, i)
+		}
+		seenLevels[lvl.Level] = struct{}{}
 	}
 	if c.GiftLimits.MaxPerGift < 0 ||
 		c.GiftLimits.DailyLimit < 0 ||
@@ -81,43 +91,94 @@ func (c Config) validate() error {
 		c.GiftLimits.DailyCountLimit < 0 {
 		return errors.New("gamification: GiftLimits values cannot be negative")
 	}
+	seenBadges := make(map[string]struct{}, len(c.Badges))
+	for i, b := range c.Badges {
+		if b.Key == "" {
+			return fmt.Errorf("gamification: badge at index %d must have a non-empty Key", i)
+		}
+		if _, dup := seenBadges[b.Key]; dup {
+			return fmt.Errorf("gamification: duplicate badge Key %q (index %d)", b.Key, i)
+		}
+		if b.Threshold <= 0 {
+			return fmt.Errorf("gamification: badge %q Threshold must be positive (got %d)", b.Key, b.Threshold)
+		}
+		seenBadges[b.Key] = struct{}{}
+	}
 	return nil
+}
+
+type configOverrides struct {
+	windowDays          bool
+	maxPerGift          bool
+	dailyLimit          bool
+	dailyPerTargetLimit bool
+	dailyCountLimit     bool
 }
 
 // Engine coordinates levels, Sparks rules, badges, leaderboards, point gifts,
 // and shop redemptions backed by a [LedgerStore]. Engine implements
 // [laravel.Package].
 type Engine struct {
-	configure []func(*Config)
-
-	mu    sync.RWMutex
-	cfg   Config
-	store LedgerStore
+	mu          sync.RWMutex
+	initialized bool
+	overrides   configOverrides
+	cfg         Config
+	store       LedgerStore
 }
 
 // New creates a gamification [Engine] with [DefaultConfig] modified by
 // configure functions. It is ready for standalone use immediately and may also
 // be installed into Laravel via laravel.Options.Packages.
+//
+// For standalone engines where configuration errors should be checked eagerly
+// (without Laravel [Engine.Register]), use [NewChecked].
 func New(configure ...func(*Config)) *Engine {
-	cfg := buildConfig(DefaultConfig(), configure)
+	cfg, overrides := buildConfigWithOverrides(DefaultConfig(), configure)
 	return &Engine{
-		configure: append([]func(*Config){}, configure...),
-		cfg:       cfg,
-		store:     resolveStore(cfg),
+		initialized: true,
+		overrides:   overrides,
+		cfg:         cfg,
+		store:       resolveStore(cfg),
 	}
 }
 
-func buildConfig(base Config, configure []func(*Config)) Config {
+// NewChecked creates a gamification [Engine] and validates the resulting
+// [Config] using the same rules enforced by [Engine.Register].
+func NewChecked(configure ...func(*Config)) (*Engine, error) {
+	cfg, overrides := buildConfigWithOverrides(DefaultConfig(), configure)
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return &Engine{
+		initialized: true,
+		overrides:   overrides,
+		cfg:         cfg,
+		store:       resolveStore(cfg),
+	}, nil
+}
+
+func buildConfigWithOverrides(base Config, configure []func(*Config)) (Config, configOverrides) {
 	cfg := base
 	for _, fn := range configure {
 		if fn != nil {
 			fn(&cfg)
 		}
 	}
+	overrides := configOverrides{
+		windowDays:          cfg.WindowDays != base.WindowDays,
+		maxPerGift:          cfg.GiftLimits.MaxPerGift != base.GiftLimits.MaxPerGift,
+		dailyLimit:          cfg.GiftLimits.DailyLimit != base.GiftLimits.DailyLimit,
+		dailyPerTargetLimit: cfg.GiftLimits.DailyPerTargetLimit != base.GiftLimits.DailyPerTargetLimit,
+		dailyCountLimit:     cfg.GiftLimits.DailyCountLimit != base.GiftLimits.DailyCountLimit,
+	}
+	return finalizeConfig(cfg), overrides
+}
+
+func finalizeConfig(cfg Config) Config {
 	if cfg.WindowDays == 0 {
 		cfg.WindowDays = DefaultWindowDays
 	}
-	if len(cfg.Levels) == 0 {
+	if cfg.Levels == nil {
 		cfg.Levels = LevelsTable()
 	} else {
 		cfg.Levels = slices.Clone(cfg.Levels)
@@ -127,12 +188,12 @@ func buildConfig(base Config, configure []func(*Config)) Config {
 	} else {
 		cfg.PointValues = maps.Clone(cfg.PointValues)
 	}
-	if len(cfg.Badges) == 0 {
+	if cfg.Badges == nil {
 		cfg.Badges = DefaultBadges()
 	} else {
 		cfg.Badges = slices.Clone(cfg.Badges)
 	}
-	if len(cfg.ShopCatalog) == 0 {
+	if cfg.ShopCatalog == nil {
 		cfg.ShopCatalog = ShopCatalog()
 	} else {
 		cfg.ShopCatalog = slices.Clone(cfg.ShopCatalog)
@@ -152,28 +213,43 @@ func resolveStore(cfg Config) LedgerStore {
 
 // Register installs the gamification [Engine] into a Laravel application as a
 // service accessible via [From]. It reads GAMIFICATION_* environment variables
-// before applying any configure functions passed to [New] and validates settings.
+// for settings not explicitly overridden in [New], preserves any already
+// initialized store, and validates settings.
 func (e *Engine) Register(app *laravel.Registrar) error {
 	env := app.Env()
-	cfg := DefaultConfig()
-	cfg.WindowDays = env.Int("GAMIFICATION_WINDOW_DAYS", cfg.WindowDays)
-	cfg.GiftLimits.MaxPerGift = env.Int("GAMIFICATION_GIFT_MAX_AMOUNT", cfg.GiftLimits.MaxPerGift)
-	cfg.GiftLimits.DailyLimit = env.Int("GAMIFICATION_GIFT_DAILY_LIMIT", cfg.GiftLimits.DailyLimit)
-	cfg.GiftLimits.DailyPerTargetLimit = env.Int("GAMIFICATION_GIFT_PER_TARGET_LIMIT", cfg.GiftLimits.DailyPerTargetLimit)
-	cfg.GiftLimits.DailyCountLimit = env.Int("GAMIFICATION_GIFT_DAILY_COUNT", cfg.GiftLimits.DailyCountLimit)
 
-	cfg = buildConfig(cfg, e.configure)
+	e.mu.Lock()
+	cfg := e.cfg
+	if !e.initialized {
+		cfg = DefaultConfig()
+	}
+	if !e.overrides.windowDays {
+		cfg.WindowDays = env.Int("GAMIFICATION_WINDOW_DAYS", cfg.WindowDays)
+	}
+	if !e.overrides.maxPerGift {
+		cfg.GiftLimits.MaxPerGift = env.Int("GAMIFICATION_GIFT_MAX_AMOUNT", cfg.GiftLimits.MaxPerGift)
+	}
+	if !e.overrides.dailyLimit {
+		cfg.GiftLimits.DailyLimit = env.Int("GAMIFICATION_GIFT_DAILY_LIMIT", cfg.GiftLimits.DailyLimit)
+	}
+	if !e.overrides.dailyPerTargetLimit {
+		cfg.GiftLimits.DailyPerTargetLimit = env.Int("GAMIFICATION_GIFT_PER_TARGET_LIMIT", cfg.GiftLimits.DailyPerTargetLimit)
+	}
+	if !e.overrides.dailyCountLimit {
+		cfg.GiftLimits.DailyCountLimit = env.Int("GAMIFICATION_GIFT_DAILY_COUNT", cfg.GiftLimits.DailyCountLimit)
+	}
+
+	cfg = finalizeConfig(cfg)
 	if err := cfg.validate(); err != nil {
+		e.mu.Unlock()
 		return err
 	}
 
-	e.mu.Lock()
 	e.cfg = cfg
-	if cfg.Store != nil {
-		e.store = cfg.Store
-	} else if e.store == nil {
+	if e.store == nil {
 		e.store = resolveStore(cfg)
 	}
+	e.initialized = true
 	e.mu.Unlock()
 
 	app.Services(e)
@@ -331,10 +407,38 @@ func (e *Engine) Spend(ctx context.Context, req SpendRequest) (*LedgerEntry, boo
 // RedeemShopItem validates item availability, member rolling-window level,
 // spendable balance, and requestID idempotency, then atomically debits the
 // item's cost from the member's wallet.
+//
+// If requestID was already committed for (userID, itemID), the original
+// committed entry is replayed regardless of subsequent catalog price,
+// availability, or membership changes.
 func (e *Engine) RedeemShopItem(ctx context.Context, userID, itemID, requestID string) (*LedgerEntry, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
 	e.mu.RLock()
 	catalog := e.cfg.ShopCatalog
+	store := e.store
 	e.mu.RUnlock()
+
+	idemKey := ""
+	if requestID != "" {
+		idemKey = fmt.Sprintf("shop:%s:%s", escapeKeyPart(userID), escapeKeyPart(requestID))
+	}
+
+	lookupStore, hasLookup := store.(idempotencyLookupStore)
+	if idemKey != "" && userID != "" && hasLookup {
+		existing, found, err := lookupStore.LookupByIdempotencyKey(ctx, idemKey)
+		if err != nil {
+			return nil, false, err
+		}
+		if found {
+			if existing.UserID != userID || existing.Type != PointShopRedemption || existing.RefID != itemID {
+				return nil, false, ErrIdempotencyConflict
+			}
+			return existing, false, nil
+		}
+	}
 
 	var item ShopItem
 	found := false
@@ -352,11 +456,7 @@ func (e *Engine) RedeemShopItem(ctx context.Context, userID, itemID, requestID s
 		return nil, false, ErrItemUnavailable
 	}
 
-	idemKey := ""
-	if requestID != "" {
-		idemKey = fmt.Sprintf("shop:%s:%s", escapeKeyPart(userID), escapeKeyPart(requestID))
-	}
-	return e.Spend(ctx, SpendRequest{
+	entry, created, err := e.Spend(ctx, SpendRequest{
 		UserID:         userID,
 		Type:           PointShopRedemption,
 		Amount:         item.Cost,
@@ -365,6 +465,16 @@ func (e *Engine) RedeemShopItem(ctx context.Context, userID, itemID, requestID s
 		MinLevel:       item.MinLevel,
 		Message:        item.Name,
 	})
+	if errors.Is(err, ErrIdempotencyConflict) && idemKey != "" && userID != "" && hasLookup {
+		existing, ok, lookupErr := lookupStore.LookupByIdempotencyKey(ctx, idemKey)
+		if lookupErr != nil {
+			return nil, false, lookupErr
+		}
+		if ok && existing.UserID == userID && existing.Type == PointShopRedemption && existing.RefID == itemID {
+			return existing, false, nil
+		}
+	}
+	return entry, created, err
 }
 
 // Summary returns a member's lifetime balance, earned totals, and rolling level.

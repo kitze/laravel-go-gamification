@@ -111,14 +111,17 @@ func ProgressForXPIn(table []LevelInfo, xp int) LevelProgress {
 	if len(table) == 0 {
 		return LevelProgress{XP: xp, Ratio: 1}
 	}
-	lvl := LevelForXPIn(table, xp)
-	var next *LevelInfo
-	for i := range table {
-		if table[i].Level == lvl.Level+1 {
-			candidate := table[i]
-			next = &candidate
-			break
+	idx := 0
+	for i, candidate := range table {
+		if xp >= candidate.MinPoints {
+			idx = i
 		}
+	}
+	lvl := table[idx]
+	var next *LevelInfo
+	if idx+1 < len(table) {
+		candidate := table[idx+1]
+		next = &candidate
 	}
 
 	earnedInLevel := max(subIntSat(xp, lvl.MinPoints), 0)

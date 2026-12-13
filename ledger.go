@@ -2,9 +2,13 @@ package gamification
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"math/bits"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -13,15 +17,17 @@ import (
 
 // Sentinel errors returned by [LedgerStore] and [Engine] operations.
 var (
-	ErrInvalidUser         = errors.New("gamification: user ID is required")
-	ErrInvalidAmount       = errors.New("gamification: amount must be positive")
-	ErrSelfTransfer        = errors.New("gamification: cannot gift Sparks to yourself")
-	ErrInsufficientBalance = errors.New("gamification: insufficient Sparks balance")
-	ErrLevelRequired       = errors.New("gamification: member level is too low")
-	ErrItemNotFound        = errors.New("gamification: shop item not found")
-	ErrItemUnavailable     = errors.New("gamification: shop item is not available")
-	ErrIdempotencyConflict = errors.New("gamification: idempotency key already used with different parameters")
-	ErrGiftLimitExceeded   = errors.New("gamification: gift limit exceeded")
+	ErrInvalidUser             = errors.New("gamification: user ID is required")
+	ErrInvalidAmount           = errors.New("gamification: amount must be positive")
+	ErrSelfTransfer            = errors.New("gamification: cannot gift Sparks to yourself")
+	ErrInsufficientBalance     = errors.New("gamification: insufficient Sparks balance")
+	ErrLevelRequired           = errors.New("gamification: member level is too low")
+	ErrItemNotFound            = errors.New("gamification: shop item not found")
+	ErrItemUnavailable         = errors.New("gamification: shop item is not available")
+	ErrIdempotencyConflict     = errors.New("gamification: idempotency key already used with different parameters")
+	ErrGiftLimitExceeded       = errors.New("gamification: gift limit exceeded")
+	ErrPartialTransferReversal = errors.New("gamification: cannot partially reverse a transfer")
+	ErrInvalidMetadata         = errors.New("gamification: unsupported metadata value")
 )
 
 // LedgerFilter selects a slice of a member's point ledger, matching
@@ -135,16 +141,39 @@ type LedgerStore interface {
 	Standings(ctx context.Context, window PeriodWindow, limit int) ([]RankedStanding, error)
 }
 
+type idempotencyLookupStore interface {
+	LookupByIdempotencyKey(ctx context.Context, key string) (*LedgerEntry, bool, error)
+}
+
+type userTotals struct {
+	balance     int
+	earnedTotal int
+}
+
+type senderDayKey struct {
+	senderID string
+	dayStart int64
+}
+
+type dailyGiftStats struct {
+	sentTotal int
+	count     int
+	byTarget  map[string]int
+}
+
 // MemoryStore is a concurrency-safe in-memory [LedgerStore] implementation
 // suitable for single-node apps, prototypes, and tests.
 type MemoryStore struct {
-	mu                sync.RWMutex
-	now               func() time.Time
-	nextID            uint64
-	entries           []*LedgerEntry
-	byIdemKey         map[string]*LedgerEntry
-	giftsByKey        map[giftIdemKey]*giftRecord
-	giftsByTransferID map[string]giftIdemKey
+	mu                 sync.RWMutex
+	now                func() time.Time
+	nextID             uint64
+	entries            []*LedgerEntry
+	entriesByUser      map[string][]*LedgerEntry
+	totalsByUser       map[string]userTotals
+	dailyGiftsBySender map[senderDayKey]*dailyGiftStats
+	byIdemKey          map[string]*LedgerEntry
+	giftsByKey         map[giftIdemKey]*giftRecord
+	giftsByTransferID  map[string]giftIdemKey
 }
 
 type giftIdemKey struct {
@@ -160,10 +189,13 @@ type giftRecord struct {
 // NewMemoryStore creates an empty, thread-safe in-memory [LedgerStore].
 func NewMemoryStore(opts ...func(*MemoryStore)) *MemoryStore {
 	s := &MemoryStore{
-		now:               func() time.Time { return time.Now().UTC() },
-		byIdemKey:         make(map[string]*LedgerEntry),
-		giftsByKey:        make(map[giftIdemKey]*giftRecord),
-		giftsByTransferID: make(map[string]giftIdemKey),
+		now:                func() time.Time { return time.Now().UTC() },
+		entriesByUser:      make(map[string][]*LedgerEntry),
+		totalsByUser:       make(map[string]userTotals),
+		dailyGiftsBySender: make(map[senderDayKey]*dailyGiftStats),
+		byIdemKey:          make(map[string]*LedgerEntry),
+		giftsByKey:         make(map[giftIdemKey]*giftRecord),
+		giftsByTransferID:  make(map[string]giftIdemKey),
 	}
 	for _, fn := range opts {
 		if fn != nil {
@@ -195,6 +227,30 @@ func (s *MemoryStore) resolveTimeLocked(t time.Time) time.Time {
 	return s.now().UTC()
 }
 
+// LookupByIdempotencyKey returns a cloned entry for key if present.
+func (s *MemoryStore) LookupByIdempotencyKey(ctx context.Context, key string) (*LedgerEntry, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if key == "" {
+		return nil, false, nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	entry, ok := s.byIdemKey[key]
+	if !ok {
+		return nil, false, nil
+	}
+	cp := cloneLedgerEntry(entry)
+	return &cp, true, nil
+}
+
 // Award atomically records a positive point award, deduplicating on
 // IdempotencyKey so retries never double-award.
 func (s *MemoryStore) Award(ctx context.Context, req AwardRequest) (*LedgerEntry, bool, error) {
@@ -207,9 +263,17 @@ func (s *MemoryStore) Award(ctx context.Context, req AwardRequest) (*LedgerEntry
 	if req.Points <= 0 {
 		return nil, false, ErrInvalidAmount
 	}
+	meta, err := cloneAndValidateMeta(req.Meta)
+	if err != nil {
+		return nil, false, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 
 	if req.IdempotencyKey != "" {
 		if existing, ok := s.byIdemKey[req.IdempotencyKey]; ok {
@@ -233,10 +297,10 @@ func (s *MemoryStore) Award(ctx context.Context, req AwardRequest) (*LedgerEntry
 		Points:         req.Points,
 		RefID:          req.RefID,
 		IdempotencyKey: req.IdempotencyKey,
-		Meta:           cloneMeta(req.Meta),
+		Meta:           meta,
 		CreatedAt:      s.resolveTimeLocked(req.CreatedAt),
 	}
-	s.entries = append(s.entries, entry)
+	s.appendEntryLocked(entry)
 	if req.IdempotencyKey != "" {
 		s.byIdemKey[req.IdempotencyKey] = entry
 	}
@@ -246,6 +310,12 @@ func (s *MemoryStore) Award(ctx context.Context, req AwardRequest) (*LedgerEntry
 
 // RemoveByRef deletes ledger rows linked to refID (optionally filtered to types)
 // and returns the number of removed entries.
+//
+// Transfer entries are treated as inseparable double-entry transactions:
+// attempting to reverse only one leg of a transfer fails with
+// [ErrPartialTransferReversal]. If reversing the matched entries would leave
+// any affected wallet with a negative balance, the entire operation is rejected
+// with [ErrInsufficientBalance] and the ledger remains unchanged.
 func (s *MemoryStore) RemoveByRef(ctx context.Context, refID string, types []PointType) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -265,14 +335,73 @@ func (s *MemoryStore) RemoveByRef(ctx context.Context, refID string, types []Poi
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	removed := 0
-	kept := s.entries[:0]
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	var matched []*LedgerEntry
+	hasMatchedTransferLeg := false
+	hasUnmatchedTransferLeg := false
 	for _, entry := range s.entries {
+		if entry.RefID != refID {
+			continue
+		}
+		isTransferLeg := entry.Type == PointTransferSent || entry.Type == PointTransferReceived
 		matchesType := typeSet == nil
 		if !matchesType {
 			_, matchesType = typeSet[entry.Type]
 		}
-		if entry.RefID == refID && matchesType {
+		if matchesType {
+			matched = append(matched, entry)
+			if isTransferLeg {
+				hasMatchedTransferLeg = true
+			}
+		} else if isTransferLeg {
+			hasUnmatchedTransferLeg = true
+		}
+	}
+
+	if hasMatchedTransferLeg && hasUnmatchedTransferLeg {
+		return 0, ErrPartialTransferReversal
+	}
+	if len(matched) == 0 {
+		return 0, nil
+	}
+
+	removedSet := make(map[*LedgerEntry]struct{}, len(matched))
+	affectedUsers := make(map[string]struct{})
+	affectedGiftDays := make(map[senderDayKey]struct{})
+	for _, entry := range matched {
+		removedSet[entry] = struct{}{}
+		affectedUsers[entry.UserID] = struct{}{}
+		if entry.Type == PointTransferSent {
+			dk := senderDayKey{
+				senderID: entry.UserID,
+				dayStart: startOfUTCDay(entry.CreatedAt).Unix(),
+			}
+			affectedGiftDays[dk] = struct{}{}
+		}
+	}
+
+	// Validate resulting wallet balances and totals for every affected user
+	// before mutating any state.
+	newTotals := make(map[string]userTotals, len(affectedUsers))
+	for uid := range affectedUsers {
+		totals, err := computeUserTotalsExcluding(s.entriesByUser[uid], removedSet)
+		if err != nil {
+			return 0, err
+		}
+		newTotals[uid] = totals
+	}
+
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	// Commit phase: apply all deletions and index updates atomically.
+	kept := s.entries[:0]
+	for _, entry := range s.entries {
+		if _, rm := removedSet[entry]; rm {
 			if entry.IdempotencyKey != "" {
 				delete(s.byIdemKey, entry.IdempotencyKey)
 			}
@@ -282,17 +411,40 @@ func (s *MemoryStore) RemoveByRef(ctx context.Context, refID string, types []Poi
 					delete(s.giftsByTransferID, entry.RefID)
 				}
 			}
-			removed++
 			continue
 		}
 		kept = append(kept, entry)
 	}
-	// Nil out trailing slots to allow GC.
 	for i := len(kept); i < len(s.entries); i++ {
 		s.entries[i] = nil
 	}
 	s.entries = kept
-	return removed, nil
+
+	for uid := range affectedUsers {
+		userEntries := s.entriesByUser[uid]
+		userKept := userEntries[:0]
+		for _, entry := range userEntries {
+			if _, rm := removedSet[entry]; !rm {
+				userKept = append(userKept, entry)
+			}
+		}
+		for i := len(userKept); i < len(userEntries); i++ {
+			userEntries[i] = nil
+		}
+		if len(userKept) == 0 {
+			delete(s.entriesByUser, uid)
+			delete(s.totalsByUser, uid)
+		} else {
+			s.entriesByUser[uid] = userKept
+			s.totalsByUser[uid] = newTotals[uid]
+		}
+	}
+
+	for dk := range affectedGiftDays {
+		s.rebuildDailyGiftStatsLocked(dk)
+	}
+
+	return len(matched), nil
 }
 
 // Transfer atomically transfers Sparks between wallets, enforcing balance,
@@ -310,9 +462,17 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 	if req.Amount <= 0 {
 		return nil, ErrInvalidAmount
 	}
+	sentMeta, err := cloneAndValidateMeta(req.Meta)
+	if err != nil {
+		return nil, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	transferID := ""
 	var gk giftIdemKey
@@ -341,28 +501,16 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 		return nil, fmt.Errorf("%w: exceeds max per gift (%d)", ErrGiftLimitExceeded, limits.MaxPerGift)
 	}
 
+	dk := senderDayKey{
+		senderID: req.SenderID,
+		dayStart: startOfUTCDay(now).Unix(),
+	}
 	if limits.DailyLimit > 0 || limits.DailyPerTargetLimit > 0 || limits.DailyCountLimit > 0 {
-		dayStart := startOfUTCDay(now)
-		dayEnd := dayStart.AddDate(0, 0, 1)
-		sentToday := 0
-		sentTodayToTarget := 0
-		countToday := 0
-		for _, entry := range s.entries {
-			if entry.Type != PointTransferSent || entry.UserID != req.SenderID {
-				continue
-			}
-			if entry.CreatedAt.Before(dayStart) || !entry.CreatedAt.Before(dayEnd) {
-				continue
-			}
-			amt := -entry.Points
-			if amt <= 0 {
-				continue
-			}
-			sentToday = addIntSat(sentToday, amt)
-			countToday++
-			if entry.CounterpartyID == req.RecipientID {
-				sentTodayToTarget = addIntSat(sentTodayToTarget, amt)
-			}
+		var sentToday, sentTodayToTarget, countToday int
+		if stats, ok := s.dailyGiftsBySender[dk]; ok {
+			sentToday = stats.sentTotal
+			countToday = stats.count
+			sentTodayToTarget = stats.byTarget[req.RecipientID]
 		}
 		if limits.DailyCountLimit > 0 && countToday >= limits.DailyCountLimit {
 			return nil, fmt.Errorf("%w: daily gift count limit (%d) reached", ErrGiftLimitExceeded, limits.DailyCountLimit)
@@ -407,7 +555,7 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 		CounterpartyID: req.RecipientID,
 		PresetID:       req.PresetID,
 		Message:        req.Message,
-		Meta:           cloneMeta(req.Meta),
+		Meta:           sentMeta,
 		CreatedAt:      now,
 	}
 	recvEntry := &LedgerEntry{
@@ -421,11 +569,13 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 		CounterpartyID: req.SenderID,
 		PresetID:       req.PresetID,
 		Message:        req.Message,
-		Meta:           cloneMeta(req.Meta),
+		Meta:           cloneMeta(sentMeta),
 		CreatedAt:      now,
 	}
 
-	s.entries = append(s.entries, sentEntry, recvEntry)
+	s.appendEntryLocked(sentEntry)
+	s.appendEntryLocked(recvEntry)
+	s.recordDailyGiftLocked(dk, req.RecipientID, req.Amount)
 	s.byIdemKey[sentKey] = sentEntry
 	s.byIdemKey[recvKey] = recvEntry
 
@@ -437,8 +587,10 @@ func (s *MemoryStore) Transfer(ctx context.Context, req GiftRequest, limits Gift
 		SenderBalance:  balance - req.Amount,
 	}
 	if req.RequestID != "" {
+		storedReq := req
+		storedReq.Meta = nil
 		s.giftsByKey[gk] = &giftRecord{
-			req:    req,
+			req:    storedReq,
 			result: cloneGiftResult(result),
 		}
 		s.giftsByTransferID[transferID] = gk
@@ -462,9 +614,17 @@ func (s *MemoryStore) Spend(ctx context.Context, req SpendRequest) (*LedgerEntry
 	if ptType == "" {
 		ptType = PointShopRedemption
 	}
+	meta, err := cloneAndValidateMeta(req.Meta)
+	if err != nil {
+		return nil, false, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 
 	if req.IdempotencyKey != "" {
 		if existing, ok := s.byIdemKey[req.IdempotencyKey]; ok {
@@ -509,10 +669,10 @@ func (s *MemoryStore) Spend(ctx context.Context, req SpendRequest) (*LedgerEntry
 		RefID:          req.RefID,
 		IdempotencyKey: req.IdempotencyKey,
 		Message:        req.Message,
-		Meta:           cloneMeta(req.Meta),
+		Meta:           meta,
 		CreatedAt:      now,
 	}
-	s.entries = append(s.entries, entry)
+	s.appendEntryLocked(entry)
 	if req.IdempotencyKey != "" {
 		s.byIdemKey[req.IdempotencyKey] = entry
 	}
@@ -539,34 +699,31 @@ func (s *MemoryStore) Summary(ctx context.Context, userID string, at time.Time, 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	if err := ctx.Err(); err != nil {
+		return WalletSummary{}, err
+	}
+
 	now := s.resolveTimeLocked(at)
 	rolling := RollingWindow(windowDays, now)
 
-	var balance, earnedTotal, earned30d int
-	hasEvents := false
-	for _, entry := range s.entries {
-		if entry.UserID != userID {
-			continue
-		}
-		hasEvents = true
-		balance = addIntSat(balance, entry.Points)
-		if IsEarningEntry(entry.Type, entry.Points) {
-			earnedTotal = addIntSat(earnedTotal, entry.Points)
-			if rolling.Contains(entry.CreatedAt) {
-				earned30d = addIntSat(earned30d, entry.Points)
-			}
+	userEntries := s.entriesByUser[userID]
+	totals := s.totalsByUser[userID]
+	earned30d := 0
+	for _, entry := range userEntries {
+		if IsEarningEntry(entry.Type, entry.Points) && rolling.Contains(entry.CreatedAt) {
+			earned30d = addIntSat(earned30d, entry.Points)
 		}
 	}
 
 	progress := ProgressForXPIn(levels, earned30d)
 	return WalletSummary{
 		UserID:      userID,
-		Balance:     balance,
-		EarnedTotal: earnedTotal,
+		Balance:     totals.balance,
+		EarnedTotal: totals.earnedTotal,
 		Earned30d:   earned30d,
 		Level:       progress.Level,
 		Progress:    progress,
-		HasEvents:   hasEvents,
+		HasEvents:   len(userEntries) > 0,
 	}, nil
 }
 
@@ -582,21 +739,23 @@ func (s *MemoryStore) Ledger(ctx context.Context, userID string, filter LedgerFi
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	matched := make([]LedgerEntry, 0)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	userEntries := s.entriesByUser[userID]
+	matched := make([]*LedgerEntry, 0, len(userEntries))
 	// Walk newest-first so ties in CreatedAt preserve reverse insertion order.
-	for i := len(s.entries) - 1; i >= 0; i-- {
-		entry := s.entries[i]
-		if entry.UserID != userID {
-			continue
-		}
+	for i := len(userEntries) - 1; i >= 0; i-- {
+		entry := userEntries[i]
 		if !matchesLedgerFilter(entry, filter) {
 			continue
 		}
-		matched = append(matched, cloneLedgerEntry(entry))
+		matched = append(matched, entry)
 	}
 
 	// Ensure strict descending CreatedAt order (stable preserves reverse insertion order).
-	slices.SortStableFunc(matched, func(a, b LedgerEntry) int {
+	slices.SortStableFunc(matched, func(a, b *LedgerEntry) int {
 		return b.CreatedAt.Compare(a.CreatedAt)
 	})
 
@@ -606,11 +765,16 @@ func (s *MemoryStore) Ledger(ctx context.Context, userID string, filter LedgerFi
 	if offset >= len(matched) {
 		return []LedgerEntry{}, nil
 	}
-	matched = matched[offset:]
-	if limit > 0 && len(matched) > limit {
-		matched = matched[:limit]
+	end := len(matched)
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
 	}
-	return matched, nil
+
+	page := make([]LedgerEntry, end-offset)
+	for i, entry := range matched[offset:end] {
+		page[i] = cloneLedgerEntry(entry)
+	}
+	return page, nil
 }
 
 // Standings aggregates earned Sparks (excluding non-earning transfer/bounty
@@ -622,6 +786,10 @@ func (s *MemoryStore) Standings(ctx context.Context, window PeriodWindow, limit 
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	totals := make(map[string]int)
 	for _, entry := range s.entries {
@@ -648,35 +816,112 @@ func (s *MemoryStore) Standings(ctx context.Context, window PeriodWindow, limit 
 	return ranked, nil
 }
 
-func (s *MemoryStore) balanceLocked(userID string) int {
-	total := 0
-	for _, entry := range s.entries {
-		if entry.UserID == userID {
-			total = addIntSat(total, entry.Points)
+func (s *MemoryStore) appendEntryLocked(entry *LedgerEntry) {
+	s.entries = append(s.entries, entry)
+	s.entriesByUser[entry.UserID] = append(s.entriesByUser[entry.UserID], entry)
+	totals := s.totalsByUser[entry.UserID]
+	totals.balance = addIntSat(totals.balance, entry.Points)
+	if IsEarningEntry(entry.Type, entry.Points) {
+		totals.earnedTotal = addIntSat(totals.earnedTotal, entry.Points)
+	}
+	s.totalsByUser[entry.UserID] = totals
+}
+
+func (s *MemoryStore) recordDailyGiftLocked(dk senderDayKey, recipientID string, amount int) {
+	stats, ok := s.dailyGiftsBySender[dk]
+	if !ok {
+		stats = &dailyGiftStats{byTarget: make(map[string]int)}
+		s.dailyGiftsBySender[dk] = stats
+	}
+	stats.sentTotal = addIntSat(stats.sentTotal, amount)
+	stats.count++
+	stats.byTarget[recipientID] = addIntSat(stats.byTarget[recipientID], amount)
+}
+
+func (s *MemoryStore) rebuildDailyGiftStatsLocked(dk senderDayKey) {
+	dayStart := time.Unix(dk.dayStart, 0).UTC()
+	dayEnd := dayStart.AddDate(0, 0, 1)
+	var stats *dailyGiftStats
+	for _, entry := range s.entriesByUser[dk.senderID] {
+		if entry.Type != PointTransferSent {
+			continue
+		}
+		if entry.CreatedAt.Before(dayStart) || !entry.CreatedAt.Before(dayEnd) {
+			continue
+		}
+		amt := -entry.Points
+		if amt <= 0 {
+			continue
+		}
+		if stats == nil {
+			stats = &dailyGiftStats{byTarget: make(map[string]int)}
+		}
+		stats.sentTotal = addIntSat(stats.sentTotal, amt)
+		stats.count++
+		stats.byTarget[entry.CounterpartyID] = addIntSat(stats.byTarget[entry.CounterpartyID], amt)
+	}
+	if stats == nil {
+		delete(s.dailyGiftsBySender, dk)
+	} else {
+		s.dailyGiftsBySender[dk] = stats
+	}
+}
+
+func computeUserTotalsExcluding(entries []*LedgerEntry, excluded map[*LedgerEntry]struct{}) (userTotals, error) {
+	var posHi, posLo, negHi, negLo uint64
+	var earnedTotal int
+	earnedOverflow := false
+
+	for _, entry := range entries {
+		if _, rm := excluded[entry]; rm {
+			continue
+		}
+		if entry.Points >= 0 {
+			var carry uint64
+			posLo, carry = bits.Add64(posLo, uint64(entry.Points), 0)
+			posHi += carry
+			if IsEarningEntry(entry.Type, entry.Points) {
+				if earnedTotal > math.MaxInt-entry.Points {
+					earnedOverflow = true
+				} else {
+					earnedTotal += entry.Points
+				}
+			}
+		} else {
+			mag := uint64(-(entry.Points + 1)) + 1
+			var carry uint64
+			negLo, carry = bits.Add64(negLo, mag, 0)
+			negHi += carry
 		}
 	}
-	return total
+
+	if posHi < negHi || (posHi == negHi && posLo < negLo) {
+		return userTotals{}, fmt.Errorf("%w: reversal would make wallet balance negative", ErrInsufficientBalance)
+	}
+	diffLo, borrow := bits.Sub64(posLo, negLo, 0)
+	diffHi := posHi - negHi - borrow
+	if diffHi > 0 || diffLo > uint64(math.MaxInt) || earnedOverflow {
+		return userTotals{}, fmt.Errorf("%w: reversal would overflow wallet balance", ErrInvalidAmount)
+	}
+	return userTotals{
+		balance:     int(diffLo),
+		earnedTotal: earnedTotal,
+	}, nil
+}
+
+func (s *MemoryStore) balanceLocked(userID string) int {
+	return s.totalsByUser[userID].balance
 }
 
 func (s *MemoryStore) wouldOverflowUserTotalsLocked(userID string, ptType PointType, delta int) bool {
 	if delta <= 0 {
 		return false
 	}
-	var balance, earned int
-	isEarning := IsEarningEntry(ptType, delta)
-	for _, entry := range s.entries {
-		if entry.UserID != userID {
-			continue
-		}
-		balance = addIntSat(balance, entry.Points)
-		if IsEarningEntry(entry.Type, entry.Points) {
-			earned = addIntSat(earned, entry.Points)
-		}
-	}
-	if balance > math.MaxInt-delta {
+	totals := s.totalsByUser[userID]
+	if totals.balance > math.MaxInt-delta {
 		return true
 	}
-	if isEarning && earned > math.MaxInt-delta {
+	if IsEarningEntry(ptType, delta) && totals.earnedTotal > math.MaxInt-delta {
 		return true
 	}
 	return false
@@ -684,10 +929,7 @@ func (s *MemoryStore) wouldOverflowUserTotalsLocked(userID string, ptType PointT
 
 func (s *MemoryStore) earnedInWindowLocked(userID string, window PeriodWindow) int {
 	total := 0
-	for _, entry := range s.entries {
-		if entry.UserID != userID {
-			continue
-		}
+	for _, entry := range s.entriesByUser[userID] {
 		if IsEarningEntry(entry.Type, entry.Points) && window.Contains(entry.CreatedAt) {
 			total = addIntSat(total, entry.Points)
 		}
@@ -742,31 +984,221 @@ func cloneLedgerEntry(e *LedgerEntry) LedgerEntry {
 	return cp
 }
 
+type metaVisitKey struct {
+	ptr uintptr
+	typ reflect.Type
+}
+
+var timeType = reflect.TypeOf(time.Time{})
+
 func cloneMeta(src map[string]any) map[string]any {
 	if src == nil {
 		return nil
 	}
-	dst := make(map[string]any, len(src))
-	for k, v := range src {
-		dst[k] = cloneMetaValue(v)
+	cloned, err := cloneAndValidateMeta(src)
+	if err != nil {
+		// Stored metadata was already validated on ingestion.
+		panic(err)
 	}
-	return dst
+	return cloned
 }
 
-func cloneMetaValue(v any) any {
+func cloneAndValidateMeta(src map[string]any) (map[string]any, error) {
+	if src == nil {
+		return nil, nil
+	}
+	visiting := make(map[metaVisitKey]struct{})
+	return cloneMetaMap(src, visiting)
+}
+
+func cloneMetaMap(src map[string]any, visiting map[metaVisitKey]struct{}) (map[string]any, error) {
+	if src == nil {
+		return nil, nil
+	}
+	key := metaVisitKey{ptr: reflect.ValueOf(src).Pointer(), typ: reflect.TypeOf(src)}
+	if _, seen := visiting[key]; seen {
+		return nil, fmt.Errorf("%w: cyclic map reference", ErrInvalidMetadata)
+	}
+	visiting[key] = struct{}{}
+	defer delete(visiting, key)
+
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		cp, err := cloneMetaValue(v, visiting)
+		if err != nil {
+			return nil, err
+		}
+		dst[k] = cp
+	}
+	return dst, nil
+}
+
+func cloneMetaValue(v any, visiting map[metaVisitKey]struct{}) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
 	switch val := v.(type) {
+	case bool, string,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64,
+		time.Time, time.Duration, json.Number, PointType:
+		return val, nil
+	case []byte:
+		return slices.Clone(val), nil
+	case json.RawMessage:
+		return slices.Clone(val), nil
+	case []string:
+		return slices.Clone(val), nil
+	case map[string]string:
+		return maps.Clone(val), nil
 	case map[string]any:
-		return cloneMeta(val)
+		return cloneMetaMap(val, visiting)
 	case []any:
 		if val == nil {
-			return []any(nil)
+			return []any(nil), nil
+		}
+		if len(val) > 0 {
+			key := metaVisitKey{ptr: reflect.ValueOf(val).Pointer(), typ: reflect.TypeOf(val)}
+			if _, seen := visiting[key]; seen {
+				return nil, fmt.Errorf("%w: cyclic slice reference", ErrInvalidMetadata)
+			}
+			visiting[key] = struct{}{}
+			defer delete(visiting, key)
 		}
 		cp := make([]any, len(val))
 		for i, elem := range val {
-			cp[i] = cloneMetaValue(elem)
+			c, err := cloneMetaValue(elem, visiting)
+			if err != nil {
+				return nil, err
+			}
+			cp[i] = c
 		}
-		return cp
+		return cp, nil
+	}
+
+	rv := reflect.ValueOf(v)
+	rt := rv.Type()
+	switch rv.Kind() {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Complex64, reflect.Complex128,
+		reflect.String:
+		return v, nil
+
+	case reflect.Slice:
+		if rv.IsNil() {
+			return v, nil
+		}
+		if rv.Len() > 0 {
+			key := metaVisitKey{ptr: rv.Pointer(), typ: rt}
+			if _, seen := visiting[key]; seen {
+				return nil, fmt.Errorf("%w: cyclic slice reference", ErrInvalidMetadata)
+			}
+			visiting[key] = struct{}{}
+			defer delete(visiting, key)
+		}
+		cp := reflect.MakeSlice(rt, rv.Len(), rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			elem, err := cloneMetaValue(rv.Index(i).Interface(), visiting)
+			if err != nil {
+				return nil, err
+			}
+			if elem != nil {
+				cp.Index(i).Set(reflect.ValueOf(elem))
+			}
+		}
+		return cp.Interface(), nil
+
+	case reflect.Array:
+		cp := reflect.New(rt).Elem()
+		for i := 0; i < rv.Len(); i++ {
+			elem, err := cloneMetaValue(rv.Index(i).Interface(), visiting)
+			if err != nil {
+				return nil, err
+			}
+			if elem != nil {
+				cp.Index(i).Set(reflect.ValueOf(elem))
+			}
+		}
+		return cp.Interface(), nil
+
+	case reflect.Map:
+		if rv.IsNil() {
+			return v, nil
+		}
+		key := metaVisitKey{ptr: rv.Pointer(), typ: rt}
+		if _, seen := visiting[key]; seen {
+			return nil, fmt.Errorf("%w: cyclic map reference", ErrInvalidMetadata)
+		}
+		visiting[key] = struct{}{}
+		defer delete(visiting, key)
+
+		cp := reflect.MakeMapWithSize(rt, rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			mk, err := cloneMetaValue(iter.Key().Interface(), visiting)
+			if err != nil {
+				return nil, err
+			}
+			mv, err := cloneMetaValue(iter.Value().Interface(), visiting)
+			if err != nil {
+				return nil, err
+			}
+			var valRV reflect.Value
+			if mv == nil {
+				valRV = reflect.Zero(rt.Elem())
+			} else {
+				valRV = reflect.ValueOf(mv)
+			}
+			cp.SetMapIndex(reflect.ValueOf(mk), valRV)
+		}
+		return cp.Interface(), nil
+
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return v, nil
+		}
+		key := metaVisitKey{ptr: rv.Pointer(), typ: rt}
+		if _, seen := visiting[key]; seen {
+			return nil, fmt.Errorf("%w: cyclic pointer reference", ErrInvalidMetadata)
+		}
+		visiting[key] = struct{}{}
+		defer delete(visiting, key)
+
+		elem, err := cloneMetaValue(rv.Elem().Interface(), visiting)
+		if err != nil {
+			return nil, err
+		}
+		cp := reflect.New(rt.Elem())
+		if elem != nil {
+			cp.Elem().Set(reflect.ValueOf(elem))
+		}
+		return cp.Interface(), nil
+
+	case reflect.Struct:
+		if rt == timeType {
+			return v, nil
+		}
+		cp := reflect.New(rt).Elem()
+		for i := 0; i < rt.NumField(); i++ {
+			sf := rt.Field(i)
+			if !sf.IsExported() {
+				return nil, fmt.Errorf("%w: struct %s has unexported field %s", ErrInvalidMetadata, rt, sf.Name)
+			}
+			fv, err := cloneMetaValue(rv.Field(i).Interface(), visiting)
+			if err != nil {
+				return nil, err
+			}
+			if fv != nil {
+				cp.Field(i).Set(reflect.ValueOf(fv))
+			}
+		}
+		return cp.Interface(), nil
+
 	default:
-		return v
+		return nil, fmt.Errorf("%w: %T", ErrInvalidMetadata, v)
 	}
 }

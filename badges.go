@@ -163,6 +163,9 @@ func isLowerBetterMetric(metric BadgeMetric) bool {
 
 // Qualifies reports whether stats satisfies badge's threshold.
 func Qualifies(badge BadgeDefinition, stats BadgeStats) bool {
+	if badge.Threshold <= 0 {
+		return false
+	}
 	val, ok := stats[badge.Metric]
 	if isLowerBetterMetric(badge.Metric) {
 		return ok && val > 0 && val <= badge.Threshold
@@ -172,14 +175,14 @@ func Qualifies(badge BadgeDefinition, stats BadgeStats) bool {
 
 // BadgeProgress computes integer percentage progress (0..100) for badge given stats.
 func BadgeProgress(badge BadgeDefinition, stats BadgeStats) int {
+	if badge.Threshold <= 0 {
+		return 0
+	}
 	if isLowerBetterMetric(badge.Metric) {
 		if Qualifies(badge, stats) {
 			return 100
 		}
 		return 0
-	}
-	if badge.Threshold <= 0 {
-		return 100
 	}
 	val := stats[badge.Metric]
 	if val <= 0 {
@@ -189,7 +192,7 @@ func BadgeProgress(badge BadgeDefinition, stats BadgeStats) int {
 		return 100
 	}
 	pct := int(math.Round((float64(val) / float64(badge.Threshold)) * 100))
-	return min(max(pct, 0), 100)
+	return min(max(pct, 0), 99)
 }
 
 // EvaluateBadges evaluates all defs against stats and any alreadyEarned badge

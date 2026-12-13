@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"math"
 	"slices"
-	"sort"
 	"time"
 )
 
@@ -34,8 +33,8 @@ const (
 type PeriodWindow struct {
 	Start          *time.Time `json:"windowStart"`
 	End            *time.Time `json:"windowEnd"`
-	StartExclusive bool       `json:"-"`
-	EndInclusive   bool       `json:"-"`
+	StartExclusive bool       `json:"startExclusive,omitempty"`
+	EndInclusive   bool       `json:"endInclusive,omitempty"`
 }
 
 // Contains reports whether t falls within w.
@@ -222,29 +221,15 @@ func RankStandings(rows []Standing) []RankedStanding {
 }
 
 // RankForUser computes a user's competition rank against a standings snapshot
-// in O(log n) using binary search, adjusting if the user's live earnedPoints
-// differs from their cached total (matches rankAgainstStandings in
-// point-standings.ts).
+// in a single O(n) pass with O(1) auxiliary memory, adjusting if the user's
+// live earnedPoints differs from their cached total (matches
+// rankAgainstStandings in point-standings.ts).
 func RankForUser(standings []Standing, userID string, earnedPoints int) int {
-	desc := make([]int, len(standings))
-	var ownCached int
-	var hasCached bool
-	for i, row := range standings {
-		desc[i] = row.Points
-		if row.UserID == userID {
-			ownCached = row.Points
-			hasCached = true
+	rank := 1
+	for _, row := range standings {
+		if row.UserID != userID && row.Points > earnedPoints {
+			rank++
 		}
-	}
-	slices.SortFunc(desc, func(a, b int) int { return cmp.Compare(b, a) })
-
-	// Count entries strictly greater than earnedPoints.
-	strictlyGreater := sort.Search(len(desc), func(i int) bool {
-		return desc[i] <= earnedPoints
-	})
-	rank := 1 + strictlyGreater
-	if hasCached && ownCached > earnedPoints {
-		rank--
 	}
 	return rank
 }
